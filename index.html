@@ -141,7 +141,7 @@
 
 
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="stylesheet" href="evolvefit-polish.css?v=35">
+<link rel="stylesheet" href="evolvefit-polish.css?v=38">
 <meta name="application-name" content="EvolveFit">
 <style id="evolvefit-pro-features-css">
 .ef-pro-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
@@ -717,6 +717,8 @@ function normalize(s) {
    cardio:Array.isArray(se.cardio)?se.cardio.filter(c=>c&&typeof c==="object").map(c=>({...c,name:String(c.name||"Cardio").trim()||"Cardio",minutes:Math.max(0,parseInt(c.minutes,10)||0)})).filter(c=>c.minutes>0):[]
  }));
  s.profile = s.profile && typeof s.profile === "object" ? s.profile : {};
+ if(isDateKey(s.profile.scheduledCycleStart)&&s.profile.scheduledCycleStart<=todayKey)
+   beginTrainingCycle(s,s.profile.scheduledCycleStart);
  migrateTravelCalendarProfile(s.profile);
  delete s.profile.aiCloudConsent;
  delete s.profile.bfStart;
@@ -1904,6 +1906,29 @@ function weekFromMonday(days) {
 const TRAVEL_CYCLE_START="2026-11-09";
 const TRAVEL_PAUSE_START="2026-11-19",TRAVEL_PAUSE_END="2026-12-06",TRAVEL_RESUME="2026-12-07";
 const isTravelCycle=startKey=>startKey===TRAVEL_CYCLE_START;
+// Guarda as datas de cada calendário anterior: reiniciar não reinterpreta sessões antigas.
+function calendarRunForDate(startKey,dateKey,state){
+ const archives=Array.isArray(state?.profile?.cycleHistory)?state.profile.cycleHistory:[];
+ if(dateKey<startKey){
+  const prior=archives.find(run=>isDateKey(run.start)&&isDateKey(run.end)&&run.start<=dateKey&&dateKey<run.end);
+  if(prior)return {start:prior.start,end:prior.end};
+ }
+ const archived=archives.find(run=>run.start===startKey);
+ return {start:startKey,end:archived?.end||null};
+}
+function beginTrainingCycle(state,newStart){
+ if(!isDateKey(newStart)||mondayKey(newStart)!==newStart)return false;
+ state.profile=state.profile&&typeof state.profile==="object"?state.profile:{};
+ const oldStart=state.profile.progressionCycleStart;
+ if(oldStart===newStart){delete state.profile.scheduledCycleStart;return false;}
+ if(oldStart&&oldStart<newStart){
+  state.profile.cycleHistory=[...(state.profile.cycleHistory||[]),{start:oldStart,end:newStart}];
+ }
+ state.profile.progressionCycleStart=newStart;
+ state.profile.manualCycleStart=true;
+ delete state.profile.scheduledCycleStart;
+ return true;
+}
 const inTravelPause=(startKey,dateKey,state)=>!!pauseForDate(startKey,dateKey,state);
 const utcDay=key=>{const [y,m,d]=String(key).split("-").map(Number);return Date.UTC(y,m-1,d);};
 const mondayKey=key=>{const d=new Date(String(key)+"T12:00:00"),n=d.getDay();return iso(addDays(d,n===0?-6:1-n));};
@@ -1916,12 +1941,13 @@ function manualPauses(state){
   .map(p=>({...p,effectiveStart:mondayKey(p.start),resume:nextMondayKey(p.end),legacy:false}))
   .sort((a,b)=>a.effectiveStart.localeCompare(b.effectiveStart));
 }
-function calendarPauses(startKey,state){
- const travel=isTravelCycle(startKey)?[{id:"travel-2026",start:TRAVEL_PAUSE_START,end:TRAVEL_PAUSE_END,effectiveStart:TRAVEL_PAUSE_START,resume:TRAVEL_RESUME,legacy:true,completed:true}]:[];
- return [...travel,...manualPauses(state)].sort((a,b)=>a.effectiveStart.localeCompare(b.effectiveStart));
+function calendarPauses(startKey,state,dateKey=startKey){
+ const run=calendarRunForDate(startKey,dateKey,state),first=mondayKey(run.start);
+ const travel=isTravelCycle(run.start)?[{id:"travel-2026",start:TRAVEL_PAUSE_START,end:TRAVEL_PAUSE_END,effectiveStart:TRAVEL_PAUSE_START,resume:TRAVEL_RESUME,legacy:true,completed:true}]:[];
+ return [...travel,...manualPauses(state)].filter(p=>p.effectiveStart>=first&&(!run.end||p.effectiveStart<run.end)).sort((a,b)=>a.effectiveStart.localeCompare(b.effectiveStart));
 }
-const pauseForDate=(startKey,dateKey,state)=>calendarPauses(startKey,state).find(p=>dateKey>=p.effectiveStart&&dateKey<p.resume)||null;
-const lastPauseBefore=(startKey,dateKey,state)=>calendarPauses(startKey,state).filter(p=>dateKey>=p.resume).at(-1)||null;
+const pauseForDate=(startKey,dateKey,state)=>calendarPauses(startKey,state,dateKey).find(p=>dateKey>=p.effectiveStart&&dateKey<p.resume)||null;
+const lastPauseBefore=(startKey,dateKey,state)=>calendarPauses(startKey,state,dateKey).filter(p=>dateKey>=p.resume).at(-1)||null;
 function calendarWeekStart(startKey,globalWeek,state){
  if(!startKey||!globalWeek)return null;
  const first=mondayKey(startKey);
@@ -1957,26 +1983,28 @@ function pauseLoadsAt(state,monday){
  return loads;
 }
 function previousProgressionCycleStart(startKey,dateKey,state){
+ const runStart=calendarRunForDate(startKey,dateKey,state).start;
  const active=progressionCycleStartFor(startKey,dateKey,state);
- if(!active||active===startKey)return null;
+ if(!active||active===runStart)return null;
  if(state){
   const week=globalProgressionWeekNumber(startKey,dateKey,state);
   const first=1+Math.floor((week-1)/8)*8;
-  return calendarBlockStart(startKey,first-8,state);
+  return calendarBlockStart(runStart,first-8,state);
  }
  if(isTravelCycle(startKey)&&active==="2027-01-25")return startKey;
  return iso(addDays(new Date(active+"T12:00:00"),-56));
 }
 function globalProgressionWeekNumber(startKey,dateKey,state) {
  if(!startKey||!dateKey)return null;
- if(dateKey<startKey||pauseForDate(startKey,dateKey,state))return null;
+ const runStart=calendarRunForDate(startKey,dateKey,state).start;
+ if(dateKey<runStart||pauseForDate(startKey,dateKey,state))return null;
  let week;
- if(isTravelCycle(startKey)){
+ if(isTravelCycle(runStart)){
   week=dateKey<TRAVEL_RESUME?1:2+Math.floor(dayOffset(TRAVEL_RESUME,mondayKey(dateKey))/7);
  }else{
-  week=1+Math.floor(dayOffset(mondayKey(startKey),mondayKey(dateKey))/7);
+  week=1+Math.floor(dayOffset(mondayKey(runStart),mondayKey(dateKey))/7);
  }
- for(const pause of manualPauses(state)){
+ for(const pause of calendarPauses(startKey,state,dateKey).filter(p=>!p.legacy)){
   if(dateKey>=pause.resume){
    const skipped=dayOffset(pause.effectiveStart,pause.resume)/7;
    week-=skipped-(pause.completed?1:0);
@@ -1987,8 +2015,8 @@ function globalProgressionWeekNumber(startKey,dateKey,state) {
 function progressionWeekNumber(startKey,dateKey,state) {
  const globalWeek=globalProgressionWeekNumber(startKey,dateKey,state);
  if(globalWeek==null)return null;
- // O segundo bloco da viagem arranca já treinado: 9–11 linear, 12–15 dupla, 16 deload.
- if(isTravelCycle(startKey)&&globalWeek>=9&&globalWeek<=16)return globalWeek===16?8:globalWeek>=15?7:globalWeek-7;
+ // Blocos seguintes: três semanas lineares, quatro de dupla progressão, deload.
+ if((isTravelCycle(calendarRunForDate(startKey,dateKey,state).start)||state?.profile?.manualCycleStart&&calendarRunForDate(startKey,dateKey,state).start===state.profile.progressionCycleStart)&&globalWeek>=9&&globalWeek<=16)return globalWeek===16?8:globalWeek>=15?7:globalWeek-7;
  if(globalWeek>=17){
    const phase=(globalWeek-1)%8;
    return [2,3,4,5,6,7,7,8][phase]; // bloco 3+: três lineares, quatro duplas, deload
@@ -1997,20 +2025,26 @@ function progressionWeekNumber(startKey,dateKey,state) {
  }
  const TRAVEL_WEIGHT_CHECKPOINTS={"2026-12-20":"91–92 kg","2027-01-10":"89,5–90,5 kg","2027-01-24":"88,5–89,5 kg"};
 const travelWeightCheckpoint=(startKey,dateKey,state)=>{
- if(!isTravelCycle(startKey))return null;
+ const runStart=calendarRunForDate(startKey,dateKey,state).start;
+ if(!isTravelCycle(runStart))return null;
  if(!state)return TRAVEL_WEIGHT_CHECKPOINTS[dateKey]||null;
  for(const [original,label] of Object.entries(TRAVEL_WEIGHT_CHECKPOINTS)){
-  const week=globalProgressionWeekNumber(startKey,original);
-  let shifted=calendarWeekStart(startKey,week,state);
+  const week=globalProgressionWeekNumber(runStart,original);
+  let shifted=calendarWeekStart(runStart,week,state);
   // Se a semana já estava completa quando começou a pausa, o checkpoint
   // passa para o primeiro domingo ativo após a retoma.
-  for(let next=1;!shifted&&next<=8;next++)shifted=calendarWeekStart(startKey,week+next,state);
+  for(let next=1;!shifted&&next<=8;next++)shifted=calendarWeekStart(runStart,week+next,state);
   if(shifted&&dateKey===iso(addDays(new Date(shifted+"T12:00:00"),dayOffset(mondayKey(original),original))))return label;
  }
  return null;
 };
 function isBlockCheckpointDate(startKey,dateKey,state){
- if(!isTravelCycle(startKey)||!isDateKey(dateKey))return false;
+ if(!isDateKey(dateKey))return false;
+ const runStart=calendarRunForDate(startKey,dateKey,state).start;
+ if(!isTravelCycle(runStart)){
+  const week=globalProgressionWeekNumber(startKey,dateKey,state);
+  return !!state?.profile?.manualCycleStart&&runStart===state.profile.progressionCycleStart&&week>=8&&week%8===0&&new Date(dateKey+"T12:00:00").getDay()===0;
+ }
  if(!state){const days=dayOffset("2027-01-24",dateKey);return days>=0&&days%56===0;}
  const week=globalProgressionWeekNumber(startKey,dateKey,state);
  if(week==null||week<8||new Date(dateKey+"T12:00:00").getDay()!==0)return false;
@@ -2018,9 +2052,9 @@ function isBlockCheckpointDate(startKey,dateKey,state){
  // Se o deload foi concluído antes de uma pausa, o check-in
  // fica para o primeiro domingo após a retoma, nunca durante a pausa.
  for(let target=8;target<=week;target+=8){
-  if(calendarWeekStart(startKey,target,state))continue;
+  if(calendarWeekStart(runStart,target,state))continue;
   for(let next=1;next<=8;next++){
-   const resumed=calendarWeekStart(startKey,target+next,state);
+   const resumed=calendarWeekStart(runStart,target+next,state);
    if(resumed){if(mondayKey(dateKey)===resumed)return true;break;}
   }
  }
@@ -2030,8 +2064,8 @@ function blockWeek(startKey,dateKey,state){
   const week=globalProgressionWeekNumber(startKey,dateKey,state);
   return week!=null&&week>=9?((week-9)%8)+1:null;
  }
- const inBlock2Maintenance=(startKey,dateKey,state)=>isTravelCycle(startKey)&&globalProgressionWeekNumber(startKey,dateKey,state)>=9&&blockWeek(startKey,dateKey,state)<=2;
- const inBlock2Deficit=(startKey,dateKey,state)=>isTravelCycle(startKey)&&globalProgressionWeekNumber(startKey,dateKey,state)>=9&&blockWeek(startKey,dateKey,state)>2;
+ const inBlock2Maintenance=(startKey,dateKey,state)=>isTravelCycle(calendarRunForDate(startKey,dateKey,state).start)&&globalProgressionWeekNumber(startKey,dateKey,state)>=9&&blockWeek(startKey,dateKey,state)<=2;
+ const inBlock2Deficit=(startKey,dateKey,state)=>isTravelCycle(calendarRunForDate(startKey,dateKey,state).start)&&globalProgressionWeekNumber(startKey,dateKey,state)>=9&&blockWeek(startKey,dateKey,state)>2;
  function longMaintenanceThreshold(body,after="2026-10-29"){
   const entries=(body||[]).filter(r=>/^\d{4}-\d{2}-\d{2}$/.test(r.date)&&r.date>after).slice().sort((a,b)=>a.date.localeCompare(b.date));
   const weights=entries.filter(r=>Number(r.weight)>0);
@@ -2046,7 +2080,7 @@ function blockWeek(startKey,dateKey,state){
  }
  function nutritionPhase(state,dateKey){
   const start=state?.profile?.progressionCycleStart;
-  if(!isTravelCycle(start)&&!pauseForDate(start,dateKey,state))return null;
+  if(!isTravelCycle(calendarRunForDate(start,dateKey,state).start)&&!pauseForDate(start,dateKey,state))return null;
   const stop=state.profile.longMaintenanceSince||longMaintenanceThreshold((state.body||[]).filter(r=>r.date<=dateKey))?.date;
   if(stop&&dateKey>=stop)return "longMaintenance";
   if(pauseForDate(start,dateKey,state))return "pauseMaintenance";
@@ -2181,7 +2215,8 @@ function pulldownMilestoneReached(state,blockStartWeek){
  if(state){
   const week=globalProgressionWeekNumber(startKey,dateKey,state);
   if(week==null)return null;
-  return calendarBlockStart(startKey,1+Math.floor((week-1)/8)*8,state);
+  const runStart=calendarRunForDate(startKey,dateKey,state).start;
+  return calendarBlockStart(runStart,1+Math.floor((week-1)/8)*8,state);
  }
  if(isTravelCycle(startKey)){
   const week=globalProgressionWeekNumber(startKey,dateKey);
@@ -2895,7 +2930,10 @@ function Dashboard({
  // sem precisar de recarregar a página.
  useEffect(() => {
  const check = () => {
- if (refreshTodayIfNeeded()) setDayTick(t => t + 1);
+  if(refreshTodayIfNeeded()) {
+   setDayTick(t => t + 1);
+   if(stateRef.current?.profile?.scheduledCycleStart<=todayKey)update(()=>{});
+  }
  };
  check();
  const interval = setInterval(check, 60000);
@@ -3676,7 +3714,7 @@ function Section({
 function PauseManager({state,update}){
  const h=React.createElement,startKey=state.profile?.progressionCycleStart;
  const [start,setStart]=useState(""),[end,setEnd]=useState(""),[message,setMessage]=useState("");
- const pauses=calendarPauses(startKey,state);
+ const pauses=calendarPauses(startKey,state,todayKey);
  const pretty=key=>new Date(key+"T12:00:00").toLocaleDateString("pt-PT",{day:"numeric",month:"short",year:"numeric"});
  const add=()=>{
   if(!startKey){setMessage("Ativa primeiro um calendário de treino em Treinos.");return;}
@@ -3708,9 +3746,29 @@ function PauseManager({state,update}){
     h("small",null,(p.legacy?"Calendário original mantido · ":"Escolheste "+pretty(p.start)+" – "+pretty(p.end)+" · ")+"retoma "+pretty(p.resume)+(p.legacy?"":p.completed?" · semana inicial feita":" · repetir semana inicial"))),
    !p.legacy&&h("button",{type:"button",className:"menu-btn",onClick:()=>remove(p.id),"aria-label":"Remover pausa de "+p.start},"Remover")))));
 }
+function CycleRestart({state,update}){
+ const h=React.createElement,next=nextMondayKey(todayKey);
+ const [start,setStart]=useState(next),[message,setMessage]=useState("");
+ const apply=()=>{
+  if(!isDateKey(start)||mondayKey(start)!==start||start<next){setMessage("Escolhe uma segunda-feira futura (a partir de "+next+") para manter intacta a semana atual.");return;}
+  if(start===state.profile?.progressionCycleStart){setMessage("O calendário já começa nessa data.");return;}
+  if(start===state.profile?.scheduledCycleStart){setMessage("O novo ciclo já está agendado para essa data.");return;}
+  if(!window.confirm("Iniciar novo ciclo na segunda-feira "+start+"? A fase volta à semana 1 a partir dessa data. As cargas atuais, sessões, medidas, pausas e personalizações ficam guardadas. Nada é apagado."))return;
+  update(s=>{s.profile.scheduledCycleStart=start;});
+  setMessage("Novo ciclo marcado para "+start+". Até lá, o calendário atual mantém-se; Histórico preservado.");
+ };
+ return h("section",{className:"evf-cycle-restart"},
+  h("strong",null,"Iniciar novo ciclo"),
+  state.profile?.scheduledCycleStart&&h("p",{className:"evf-tools-note"},"Novo ciclo agendado: "+state.profile.scheduledCycleStart+". O calendário atual continua até essa data."),
+  h("p",{className:"evf-tools-note"},"Volta à semana 1 e às fases iniciais, sem apagar o Histórico nem repor cargas. A semana atual fica como está; treinos passados continuam no seu calendário original."),
+  h("label",null,"Segunda-feira de início",h("input",{className:"in",type:"date",min:next,value:start,onChange:e=>setStart(e.target.value)})),
+  h("button",{type:"button",className:"menu-btn",onClick:apply},state.profile?.scheduledCycleStart?"Alterar data do novo ciclo":"Agendar novo ciclo"),
+  state.profile?.scheduledCycleStart&&h("button",{type:"button",className:"menu-btn",onClick:()=>{if(window.confirm("Cancelar apenas o reinício agendado? Nenhuma sessão, carga ou medida será apagada.")){update(s=>{delete s.profile.scheduledCycleStart;});setMessage("Agendamento cancelado; calendário atual intacto.");}}},"Cancelar agendamento"),
+  message&&h("p",{className:"evf-tools-message",role:"status"},message));
+}
 function PlanWorkspace({state,update,plano,planDay,setPlanDay,cycleWeek,activeCycleStart,setPlanName,setPlanEx,addPlanEx,delPlanEx,reorderPlanEx}){
  const h=React.createElement;
- const pauseCount=(state.profile?.manualPauses||[]).length+(isTravelCycle(state.profile?.progressionCycleStart)?1:0);
+ const pauseCount=state.profile?.progressionCycleStart?calendarPauses(state.profile.progressionCycleStart,state,todayKey).length:0;
  return h("div",{className:"evf-plan-workspace"},
   h("div",{className:"evf-workspace-lead"},h("strong",null,"O teu plano"),h("span",null,"Exercícios e decisões à vista. Calendário e regras quando precisares.")),
   h("section",{className:"evf-plan-exercises","aria-labelledby":"evf-plan-exercises-title"},
@@ -3721,13 +3779,29 @@ function PlanWorkspace({state,update,plano,planDay,setPlanDay,cycleWeek,activeCy
   ),
   h("details",{className:"evf-plan-disclosure"},
    h("summary",null,h("span",null,h("strong",null,"Calendário e pausas"),h("small",null,pauseCount?pauseCount+(pauseCount===1?" pausa configurada":" pausas configuradas"):"Marca uma pausa sem alterar os treinos anteriores")),h("span",{className:"evf-disclosure-chevron","aria-hidden":true},"⌄")),
-   h("div",{className:"evf-plan-disclosure-body"},h(PauseManager,{state,update}))
+   h("div",{className:"evf-plan-disclosure-body"},h(PauseManager,{state,update}),h(CycleRestart,{state,update}))
   ),
   h("details",{className:"evf-plan-disclosure"},
    h("summary",null,h("span",null,h("strong",null,"Como funciona a progressão"),h("small",null,"Fases, recomendações, deload e recuperação")),h("span",{className:"evf-disclosure-chevron","aria-hidden":true},"⌄")),
    h("div",{className:"evf-plan-disclosure-body"},h(TrainingCycleGuide))
   )
  );
+}
+// A semana visível é a do bloco; cycleWeek continua a alimentar as regras existentes.
+function trainingWeekOverview(globalWeek,cycleWeek,hasCycle,pauseSelected){
+ if(pauseSelected)return {title:"Pausa · fora do bloco",detail:"Sessão de manutenção: fica no Histórico e não altera cargas nem recomendações."};
+ if(!hasCycle)return {title:"Calendário por ativar",detail:"Podes registar o treino; ativa o calendário quando quiseres acompanhar as fases do bloco."};
+ if(globalWeek==null)return {title:"Antes do início do bloco",detail:"Consulta o Plano; a contagem começa na primeira semana ativa."};
+ const block=Math.floor((globalWeek-1)/8)+1,week=(globalWeek-1)%8+1;
+ const phase=cycleWeek===8?"Deload":cycleWeek===1?"Calibração":cycleWeek<=4?"Progressão linear":"Dupla progressão";
+ const detail=cycleWeek===8?"Metade das séries, RIR 3; sem recomendações de carga.":cycleWeek===1?"Encontra as cargas e regista reps e RIR; sem recomendação automática.":cycleWeek<=4?"Âncoras: só sobe a carga se cumprires os critérios. Confere o motivo em cada exercício.":"Ganha reps dentro do intervalo; a sugestão de carga aparece junto do exercício.";
+ return {title:"Bloco "+block+" · semana "+week+"/8 · "+phase,detail:"Semana "+globalWeek+" do programa. "+detail};
+}
+function TrainingWeekFocus({globalWeek,cycleWeek,hasCycle,pauseSelected}){
+ const h=React.createElement,info=trainingWeekOverview(globalWeek,cycleWeek,hasCycle,pauseSelected);
+ return h("div",{className:"evf-training-focus",role:"note"},
+  h("span",{className:"evf-training-focus-label"},"Fase da sessão selecionada"),
+  h("strong",null,info.title),h("small",null,info.detail));
 }
 function Workouts({
  state,
@@ -3743,7 +3817,6 @@ function Workouts({
  const [showPlan, setShowPlan] = useState(false);
  const [view, setView] = useState("treino");
  const [planDay, setPlanDay] = useState(initialDay != null ? initialDay : todayIdx);
- const [showRir, setShowRir] = useState(false);
  const [workoutWeekOffset,setWorkoutWeekOffset]=useState(0);
  const currentWeekDays = weekFromMonday(state.days);
  const selectedWeekStart=addDays(new Date(currentWeekDays[0].key+"T12:00:00"),workoutWeekOffset*7);
@@ -3902,7 +3975,7 @@ function Workouts({
  });
  const daySessions = [...state.sessions].filter(s => s.dayIdx === sel && !s.maintenance && !inTravelPause(progressionCycleStart,s.date,state)).sort((a, b) => a.date.localeCompare(b.date));
  const todaySession = selectedSession;
- const lastSession = daySessions.filter(se => se.date < selectedDayKey).pop() || null;
+ const lastSession = daySessions.filter(se => se.date < selectedDayKey && (!state.profile?.manualCycleStart || se.date >= (calendarRunForDate(progressionCycleStart,selectedDayKey,state).start||""))).pop() || null;
  const progressExerciseMap=new Map();
  const progressGroupKey=e=>e.exerciseId?"id:"+e.exerciseId:"name:"+String(e.name||"").trim().toLocaleLowerCase("pt-PT");
  (plano[sel]?.ex||[]).forEach(e=>{if(e.name)progressExerciseMap.set(progressGroupKey(e),{name:e.name,exerciseId:e.exerciseId||null});});
@@ -3925,7 +3998,7 @@ function Workouts({
  const travelBanner=/*#__PURE__*/React.createElement("div",{className:"card evf-travel-banner",role:"note"},
     /*#__PURE__*/React.createElement("strong",null,travelActive?"Pausa planeada · Tailândia":"Pausa planeada para a viagem"),
     /*#__PURE__*/React.createElement("p",null,manualPauses(state).length?"Viagem mantida em 19 nov – 6 dez; pausas adicionais deslocam semanas, deload, blocos e checkpoints. Consulta Pausas para veres as datas de retoma.":"Semana 1: 9–18 nov (calibração também em 16–18 nov). Pausa: 19 nov – 6 dez. Semana 2: seg 7 dez. Deload: 18–24 jan; bloco 2: seg 25 jan. Treinos seg–sex; fins de semana para descanso."),
-    !travelActive&&/*#__PURE__*/React.createElement("button",{type:"button",className:"menu-btn main",onClick:activateTravelCycle},"Ativar este calendário (sem apagar sessões)"),
+    !travelActive&&!state.profile?.manualCycleStart&&!state.profile?.scheduledCycleStart&&/*#__PURE__*/React.createElement("button",{type:"button",className:"menu-btn main",onClick:activateTravelCycle},"Ativar este calendário (sem apagar sessões)"),
     travelActive&&!manualPauses(state).length&&/*#__PURE__*/React.createElement("small",null,"Checkpoints: 20 dez · 91–92 kg; 10 jan · 89,5–90,5 kg; 24 jan · 88,5–89,5 kg. Manutenção alimentar de 25 jan a 7 fev; sem alterar metas personalizadas automaticamente."));
  return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(TabHead, {
  title: "Treinos",
@@ -3975,7 +4048,7 @@ function Workouts({
    Object.entries(state.profile?.blockReviewDecisions?.[reviewCycleStart]||{}).filter(([,decision])=>decision.startsWith("Troca aceite:")).map(([id,decision])=>/*#__PURE__*/React.createElement("small",{key:id},"✓ "+(state.profile?.blockReviewPrevious&&Object.values(state.profile.blockReviewPrevious).find(x=>x.exerciseId===id)?.name||id)+" · "+decision+" · primeira sessão do novo exercício a RIR 3."))),
   /*#__PURE__*/React.createElement(RestTimer, null), /*#__PURE__*/React.createElement("div",{className:"training-week-nav",role:"group","aria-label":"Escolher semana de treino"},
  /*#__PURE__*/React.createElement("button",{type:"button",className:"training-week-nav-button",onClick:()=>setWorkoutWeekOffset(offset=>offset-1),"aria-label":"Ver semana anterior"},"‹"),
- /*#__PURE__*/React.createElement("span",{className:"training-week-nav-label"},(workoutWeekOffset===0?"Esta semana · ":"")+weekRangeLabel+(pauseSelected?" · pausa · fora do bloco":globalWeek?" · semana "+globalWeek+" (bloco "+cycleNumber+", semana "+(blockWeek(progressionCycleStart,selectedDayKey,state)||cycleWeek)+")":" · ciclo ainda não iniciado para esta data")),
+ /*#__PURE__*/React.createElement("span",{className:"training-week-nav-label"},(workoutWeekOffset===0?"Esta semana · ":"")+weekRangeLabel),
  /*#__PURE__*/React.createElement("button",{type:"button",className:"training-week-nav-button",disabled:workoutWeekOffset===0,onClick:()=>setWorkoutWeekOffset(offset=>Math.min(0,offset+1)),"aria-label":"Regressar à semana atual"},"›")
  ), /*#__PURE__*/React.createElement("div", {
  className: "day-picker"
@@ -3992,7 +4065,7 @@ function Workouts({
  },d.day.slice(0,3),(missed||completed)&&React.createElement("span",{
   className:"dp-dot"+(missed?" dp-dot-missed":"")
  }));
- })), pauseSelected?/*#__PURE__*/React.createElement(MaintenanceLogger,{key:"pause-"+selectedDayKey,state,update,initialDate:selectedDayKey,pause:selectedPause}) : /*#__PURE__*/React.createElement("div", {
+ })), /*#__PURE__*/React.createElement(TrainingWeekFocus,{globalWeek,cycleWeek,hasCycle:!!state.profile?.progressionCycleStart,pauseSelected}), pauseSelected?/*#__PURE__*/React.createElement(MaintenanceLogger,{key:"pause-"+selectedDayKey,state,update,initialDate:selectedDayKey,pause:selectedPause}) : /*#__PURE__*/React.createElement("div", {
  className: "card logger"
  }, /*#__PURE__*/React.createElement("div", {
  className: "logger-head"
@@ -4011,9 +4084,9 @@ function Workouts({
    if(s.trainingCompleted[selectedDayKey])delete s.trainingCompleted[selectedDayKey];
    else s.trainingCompleted[selectedDayKey]=true;
  })
- }, trainedSelected ? "Treinei ✓" : canMarkSelected ? "Treinei" : "Futuro")), !canMarkSelected && /*#__PURE__*/React.createElement("div",{className:"future-workout-note",role:"note"},"Poderás marcar o treino no próprio dia ou num dia seguinte."), /*#__PURE__*/React.createElement("button", { className: "reset-btn", onClick: () => setShowRir(v => !v) }, showRir ? "Esconder explicação de RIR" : "O que é RIR?"), showRir && /*#__PURE__*/React.createElement("div", {
- className: "rir-help"
- }, "Fazes as séries todas normalmente, apontas as reps de cada uma e, no fim da última série, perguntas-te: «Quantas ainda conseguia fazer?» Esse número é o RIR que registas."), /*#__PURE__*/React.createElement(WorkoutLogger, {
+ }, trainedSelected ? "Treinei ✓" : canMarkSelected ? "Treinei" : "Futuro")), /*#__PURE__*/React.createElement("div",{className:"evf-training-completion-note"},"«Treinei» marca a presença. Para progredir, regista carga, reps e RIR da última série abaixo."), !canMarkSelected && /*#__PURE__*/React.createElement("div",{className:"future-workout-note",role:"note"},"Poderás marcar o treino no próprio dia ou num dia seguinte."), /*#__PURE__*/React.createElement("details",{className:"evf-rir-help"},
+  /*#__PURE__*/React.createElement("summary",null,"O que é RIR?"),
+  /*#__PURE__*/React.createElement("p",null,"É o número de reps que ainda conseguirias fazer no fim da última série. Por exemplo: RIR 2 = ainda conseguias fazer mais 2 reps. Regista as reps de todas as séries, mas apenas um RIR real por exercício.")), /*#__PURE__*/React.createElement(WorkoutLogger, {
  key: sel + ":" + selectedDayKey,
  exercises: loggerExercises,
  cardioTarget: plano[sel]?.cardioMinutes||0,
@@ -4090,7 +4163,7 @@ function rirTargetLabel(exercise,cycleWeek,recoveryMode=false) {
 }
 function rirInstruction(exercise,cycleWeek,recoveryMode=false) {
  if(recoveryMode)return "Sono baixo: trabalha a RIR 3 em todas as séries e corta o último acessório.";
- if(cycleWeek===1)return progressionCategory(exercise)==="anchor"?"Calibração: procura 6–8 reps a RIR 2–3; se 8 forem fáceis, sobe 2,5 kg (tronco) ou 5 kg (pernas) na série seguinte. Sem recomendação automática.":"Calibração: encontra uma carga em que o topo saia a RIR 2–3. RIR 3 em tudo; apenas registar.";
+ if(cycleWeek===1)return progressionCategory(exercise)==="anchor"?"Calibração: procura 6–8 reps a RIR 2–3 enquanto ajustas a carga; aponta RIR 3 na última série. Se 8 forem fáceis, sobe 2,5 kg (tronco) ou 5 kg (pernas) na série seguinte. Sem recomendação automática.":"Calibração: encontra uma carga em que o topo saia a RIR 2–3. RIR 3 em tudo; apenas registar.";
  if(cycleWeek===8)return "Deload: metade das séries, última carga válida antes do deload, RIR 3; sem falha nem recomendações.";
  const category=progressionCategory(exercise);
  if(category==="anchor")return "Âncora: última série em RIR 1–2; nunca RIR 0.";
@@ -4380,7 +4453,7 @@ function PlanDayCard({
  className: "pex-rir"
  }, h("span", {
  className: "rir-lbl"
- }, "RIR última série"), h(RirChips, {
+ }, "RIR alvo · última série"), h(RirChips, {
  value: preferredRirFor(x,cycleWeek),
  target: rirTargetsFor(x,cycleWeek),
  small: true,
@@ -4695,10 +4768,11 @@ function WorkoutLogger({
  }
  })), /*#__PURE__*/React.createElement("span", {
  className: "log-progress-l"
- }, doneCount, "/", exercises.length, " feitos")), React.createElement("div",{className:"log-check-help"},"O check assinala feito; só reps e RIR alimentam a progressão."), exercises.map((x, i) => {
+ }, doneCount, "/", exercises.length, " feitos")), React.createElement("div",{className:"log-check-help"},"O check marca o exercício como feito; não substitui o registo das reps e do RIR."), exercises.map((x, i) => {
  const r = row(x, i);
  const calibrationIncrease=/hack|romanian deadlift|\brdl\b/i.test(x.name||"")?5:2.5;
  const rirTargetRange=x.calibrationPending||today?.ex?.find(e=>e.exerciseId===x.exerciseId)?.calibrationSession?[3]:(x.pauseRecalibration||x.anchor&&firstReturnDay)?[3]:rirTargetsFor(x,cycleWeek,sleepRecoveryMode);
+ const rirTargetText=isNoLogExercise(x)?"RIR não aplicável":"RIR alvo "+rirTargetRange.map(rirLabel).join("–");
  const matchExercise=se=>(se?.ex||[]).find(e=>x.exerciseId&&e.exerciseId?e.exerciseId===x.exerciseId:e.name===x.name);
  const prev = last && matchExercise(last);
  const hasCurrentReps=parseActualRepsBySet(r.repsBySet).length>0;
@@ -4709,7 +4783,7 @@ function WorkoutLogger({
  const done = exerciseMarked(x,r);
  const sug = progressionTip(history, x, currentPerf, sessionDate, recommendationWeek, cycleStart,{globalWeek,reviewWeek,sleepRecoveryMode,dayIdx,firstReturnDay:firstReturnDay||!!x.pauseRecalibration,pauseResumeDate,calendarState,block2Start:globalWeek>=9&&(globalWeek-9)%8===0&&usingPreviousPerformance&&last?.date<sessionDate,exerciseCalibration:!!(x.calibrationPending||today?.ex?.find(e=>e.exerciseId===x.exerciseId)?.calibrationSession)});
  const evidenceReps=parseActualRepsBySet(currentPerf?.repsBySet??currentPerf?.actualRepsBySet);
- const recommendationEvidence=evidenceReps.length===(parseInt(x.sets,10)||0)&&currentPerf?.rir!=null?evidenceReps.join("/")+", RIR "+rirLabel(currentPerf.rir):"";
+ const recommendationEvidence=evidenceReps.length===(parseInt(x.sets,10)||0)&&currentPerf?.rir!=null?evidenceReps.join("/")+", RIR real "+rirLabel(currentPerf.rir):"";
  const isOpen = openIdx === i;
  return /*#__PURE__*/React.createElement("div", {
  className: "log-entry" + (isOpen ? " open" : ""),
@@ -4733,9 +4807,9 @@ function WorkoutLogger({
  className: "log-name"
  }, x.name), /*#__PURE__*/React.createElement("span", {
  className: "log-sr"
- }, x.sets, "×", repsLbl(x), isUnilateralExercise(x)?" · lado direito":""), /*#__PURE__*/React.createElement("span", {
+ }, x.sets, "×", repsLbl(x), isUnilateralExercise(x)?" · lado direito":""), /*#__PURE__*/React.createElement("span",{className:"log-target"},rirTargetText), /*#__PURE__*/React.createElement("span", {
  className: "log-summary" + (done ? "" : " muted")
- }, r.cutForTime?"cortado · sem decisão":done&&isNoLogExercise(x)?"Feito · sem registo":done&&isDecisionExcludedExercise(x)?"Feito · auxiliar":done&&r.rir==null?"Feito · faltam reps/RIR":r.rir!=null?(r.weight?fmtNum(r.weight)+"kg · ":"")+"RIR "+rirLabel(r.rir)+(hasCurrentReps?"":" · faltam reps"):done?"Feito · faltam reps/RIR":"por registar"), /*#__PURE__*/React.createElement(I, {
+ }, r.cutForTime?"cortado · sem decisão":done&&isNoLogExercise(x)?"Feito · sem registo":done&&isDecisionExcludedExercise(x)?"Feito · auxiliar":done&&r.rir==null?"Feito · faltam reps/RIR":r.rir!=null?(r.weight?fmtNum(r.weight)+"kg · ":"")+"RIR real "+rirLabel(r.rir)+(hasCurrentReps?"":" · faltam reps"):done?"Feito · faltam reps/RIR":"por registar"), /*#__PURE__*/React.createElement(I, {
  name: "chevron",
  size: 14,
  className: "log-chev" + (isOpen ? " open" : "")
@@ -4744,13 +4818,19 @@ function WorkoutLogger({
  },React.createElement("strong",null,recommendationLabel),recommendationEvidence?recommendationEvidence+" → ":"",sug.text), isOpen && /*#__PURE__*/React.createElement("div", {
  className: "log-panel",
  id: "log-panel-"+i
- }, (x.anchor||x.superset||x.rest||x.week8Target||(isOptionalSetCandidate(x)&&cycleWeek>=5&&cycleWeek<=7&&x.optionalExtraSetCycleStart===extraSetCycleStart)) && React.createElement("div",{className:"log-plan-meta"},
+ }, /*#__PURE__*/React.createElement("div",{className:"evf-exercise-target"},
+  /*#__PURE__*/React.createElement("strong",null,"Alvo para hoje"),
+  /*#__PURE__*/React.createElement("span",null,x.sets," séries × ",repsLbl(x)," reps · ",rirTargetText,isNoLogExercise(x)?"":isDecisionExcludedExercise(x)?" na última série · sem recomendação de carga":" na última série")
+ ), (x.anchor||x.superset||x.rest||x.week8Target||(isOptionalSetCandidate(x)&&cycleWeek>=5&&cycleWeek<=7&&x.optionalExtraSetCycleStart===extraSetCycleStart)) && React.createElement("div",{className:"log-plan-meta"},
   x.anchor&&React.createElement("span",{className:"plan-meta-anchor"},"Âncora pesada"),
   x.anchor&&cycleWeek===1&&React.createElement("span",null,"Calibração: 8 reps fáceis? Sobe "+fmtNum(calibrationIncrease)+" kg na próxima série."),
   x.superset&&React.createElement("span",{className:"plan-meta-superset"},"Superset "+x.superset+(x.supersetPart?" · "+x.supersetPart:"")),
   x.rest&&React.createElement("span",null,"Descanso "+x.rest),
   x.week8Target&&React.createElement("span",null,"Alvo sem. 8: "+x.week8Target),
   isOptionalSetCandidate(x)&&cycleWeek>=5&&cycleWeek<=7&&x.optionalExtraSetCycleStart===extraSetCycleStart&&React.createElement("span",null,"Série extra ativa: +1")
+ ), /*#__PURE__*/React.createElement("div",{className:"evf-exercise-actual"},
+  /*#__PURE__*/React.createElement("strong",null,"O que fizeste"),
+  /*#__PURE__*/React.createElement("small",null,"Reps de cada série; RIR real só da última série.")
  ), React.createElement("label",{className:"evf-check-option"},React.createElement("input",{type:"checkbox",checked:!!r.painFlag,disabled:!canSave,onChange:e=>setField(i,"painFlag",e.target.checked)}),React.createElement("span",null,"Dor neste exercício · considerar alternativa na revisão")), isTimeCutCandidate(x,dayIdx)&&React.createElement("label",{className:"evf-check-option"},React.createElement("input",{type:"checkbox",checked:!!r.cutForTime,disabled:!canSave,onChange:e=>toggleTimeCut(i,e.target.checked,sleepRecoveryMode?"sleep":"time")}),React.createElement("span",null,r.cutForTime?"Cortado por limite de 60 min · sem recomendação":"Cortar só se necessário para respeitar 60 min; fica excluído de recomendações.")), isNoLogExercise(x)&&React.createElement("div",{className:"future-workout-note",role:"note"},"Aquecimento, ativação e cardio não geram reps/RIR nem recomendação."), isDecisionExcludedExercise(x)&&!isNoLogExercise(x)&&React.createElement("div",{className:"future-workout-note",role:"note"},"Série auxiliar: sem decisão; usa a carga do movimento principal."), !r.cutForTime&&!isNoLogExercise(x)&& /*#__PURE__*/React.createElement("div", {
  className: "log-panel-row"
  }, /*#__PURE__*/React.createElement("input", {
@@ -4785,7 +4865,7 @@ function WorkoutLogger({
  className: "rir-row"
  }, /*#__PURE__*/React.createElement("span", {
  className: "rir-lbl"
- }, "RIR final"), /*#__PURE__*/React.createElement(RirChips, {
+ }, "RIR real · última série"), /*#__PURE__*/React.createElement(RirChips, {
  value: r.rir,
  target: rirTargetRange,
  clearable: true,
