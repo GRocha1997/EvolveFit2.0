@@ -6,7 +6,7 @@ const html=fs.readFileSync(path.join(__dirname,'../../index.html'),'utf8');
 const start=html.indexOf('function PlanWorkspace('),end=html.indexOf('function Workouts(',start);
 assert(start>0&&end>start,'Plano tem componente de apresentação isolado');
 const h=(type,props,...children)=>({type,props:props||{},children});
-const ctx={React:{createElement:h},isTravelCycle:()=>false,PauseManager:'PauseManager',TrainingCycleGuide:'TrainingCycleGuide',PlanDayCard:'PlanDayCard'};
+const ctx={React:{createElement:h},isTravelCycle:()=>false,PauseManager:'PauseManager',CycleRestart:'CycleRestart',TrainingCycleGuide:'TrainingCycleGuide',PlanDayCard:'PlanDayCard'};
 vm.createContext(ctx);vm.runInContext(html.slice(start,end)+'\nthis.render=PlanWorkspace;',ctx);
 const state={profile:{manualPauses:[]}};
 const plano=Array.from({length:5},(_,i)=>({day:['Segunda','Terça','Quarta','Quinta','Sexta'][i],name:'Dia '+i,ex:[]}));
@@ -17,6 +17,7 @@ assert.equal(walk(tree,n=>n.type==='PlanDayCard').length,1,'mantém cartão edit
 const details=walk(tree,n=>n.type==='details');
 assert.equal(details.length,2,'separa calendário e progressão');
 assert.equal(walk(details[0],n=>n.type==='PauseManager').length,1);
+assert.equal(walk(details[0],n=>n.type==='CycleRestart').length,1,'reinício opcional acessível sem ocupar Treinar');
 assert.equal(walk(details[1],n=>n.type==='TrainingCycleGuide').length,1);
 assert.equal(details[0].props.open,undefined,'calendário fica consultável sem dominar o ecrã');
 const days=walk(tree,n=>n.type==='button'&&n.props.className.startsWith('dp'));
